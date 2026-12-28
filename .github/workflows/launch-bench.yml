@@ -1,0 +1,105 @@
+name: Launch bench
+
+on:
+  push:
+    branches: ["bench/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            exe: target/release/inkling-desktop.exe
+          - os: ubuntu-latest
+            exe: target/release/inkling-desktop
+          - os: macos-latest
+            exe: target/release/inkling-desktop
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux Tauri libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf pkg-config libssl-dev xvfb
+
+      - name: Read Rust version from rust-toolchain.toml
+        id: rust-version
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: launch-bench
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      - name: Build the release app
+        shell: bash
+        run: |
+          bun install --frozen-lockfile
+          bun run --cwd apps/renderer build
+          cd crates/inkling-desktop
+          bun x @tauri-apps/cli@2 build --no-bundle --features tauri-gui --config '{"build":{"beforeBuildCommand":""}}'
+          cd ../..
+          cargo build --release -p inkling-desktop --example bench_host
+
+      - name: Seed a test library
+        shell: bash
+        run: bun tools/bench/seed.ts target/release/examples/bench_host "$RUNNER_TEMP/benchlib" 300 700
+
+      - name: Get the Windows standby-list tool
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://download.sysinternals.com/files/RAMMap.zip -OutFile "$env:RUNNER_TEMP\RAMMap.zip"
+          Expand-Archive "$env:RUNNER_TEMP\RAMMap.zip" -DestinationPath "$env:RUNNER_TEMP\rammap"
+
+      - name: Time launches
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux)
+              wrap="xvfb-run -a -s '-screen 0 1920x1080x24'"
+              cold="sync && echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null" ;;
+            macOS)
+              wrap=""
+              cold="sync && sudo purge" ;;
+            Windows)
+              wrap=""
+              cold="\"$RUNNER_TEMP/rammap/RAMMap64.exe\" -accepteula -Et" ;;
+          esac
+          lib="$RUNNER_TEMP/benchlib"
+          mkdir -p bench-results
+          eval $wrap bun tools/bench/launch.ts --exe "${{ matrix.exe }}" --library "$lib" --runs 1 --label first --out bench-results/first.json
+          eval $wrap bun tools/bench/launch.ts --exe "${{ matrix.exe }}" --library "$lib" --runs 10 --label warm --out bench-results/warm.json
+          eval $wrap bun tools/bench/launch.ts --exe "${{ matrix.exe }}" --library "$lib" --runs 5 --cold "'$cold'" --label cold --out bench-results/cold.json
+          {
+            echo "### $RUNNER_OS"
+            for f in first warm cold; do
+              echo "- $f: \`$(jq -c .median bench-results/$f.json)\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: launch-bench-${{ runner.os }}
+          path: bench-results/

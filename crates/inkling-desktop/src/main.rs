@@ -20,6 +20,16 @@ struct Args {
     library_directory: Option<PathBuf>,
 }
 
+/// Launch bench only: prints a named moment in epoch milliseconds.
+fn bench_mark(name: &str) {
+    if std::env::var_os("INKLING_BENCH_REPORT").is_some() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        println!("INKLING_BENCH {name} {:.1}", now.as_secs_f64() * 1000.0);
+    }
+}
+
 fn resolve_library_dir(override_dir: Option<PathBuf>) -> PathBuf {
     override_dir.unwrap_or_else(|| {
         std::env::var_os("HOME")
@@ -35,6 +45,7 @@ fn resolve_library_dir(override_dir: Option<PathBuf>) -> PathBuf {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
+    bench_mark("main");
     init_tracing(false);
     let args = Args::parse();
     let lib_dir = resolve_library_dir(args.library_directory);
@@ -50,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mcp = %host.info.mcp_http_url,
         "inkling-desktop embedded backend ready"
     );
+    bench_mark("backendReady");
 
     let platform = if cfg!(target_os = "macos") {
         "darwin"
@@ -66,7 +78,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "mcpHttpUrl": host.info.mcp_http_url,
         "platform": platform,
     });
-    let init_script = format!("window.__INKLING_BOOTSTRAP__ = {bootstrap_json};");
+    let mut init_script = format!("window.__INKLING_BOOTSTRAP__ = {bootstrap_json};");
+    // Launch bench only: a probe script that reports when the cards painted.
+    if let (Ok(script), Ok(url)) = (
+        std::env::var("INKLING_BENCH_SCRIPT").map(std::fs::read_to_string),
+        std::env::var("INKLING_BENCH_REPORT"),
+    ) {
+        if let Ok(script) = script {
+            init_script.push_str(&script.replace("__REPORT_URL__", &format!("{url:?}")));
+        }
+    }
 
     let run_result = tauri::Builder::default()
         .setup(move |app| {
@@ -82,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay);
             }
             builder.build()?;
+            bench_mark("windowBuilt");
             Ok(())
         })
         .run(tauri::generate_context!());
